@@ -134,10 +134,11 @@ function parseGvar(b, off, sb /* signed bytes view */) {
   const sharedCount = u16(b, p); p += 2;
   const sharedOff = u32(b, p); p += 4;
   const glyphCount = u16(b, p); p += 2;
-  p += 2; // flags
+  const longOffsets = u16(b, p) & 1; p += 2;
   const dataOff = u32(b, p); p += 4;
   const offsets = [];
-  for (let i = 0; i <= glyphCount; i++) offsets.push(u32(b, p + i * 4));
+  // short offsets are stored halved, like loca
+  for (let i = 0; i <= glyphCount; i++) offsets.push(longOffsets ? u32(b, p + i * 4) : u16(b, p + i * 2) << 1);
 
   // shared tuples
   const sharedTuples = [], sharedMin = [], sharedMax = [];
