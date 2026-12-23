@@ -1,7 +1,6 @@
 node_modules/
 .DS_Store
 *.log
-Antique-Legacy-Medium/
 fonts/*
 !fonts/README.md
 !fonts/.gitkeep

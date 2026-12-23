@@ -44,7 +44,7 @@ console.log(`Using ${basename}`);
 const layouts = {};
 let ascScale = 0, descScale = 0;
 for (const fmt of FORMATS) {
-  const buf = fs.readFileSync(groups[basename][fmt]).buffer;
+  const buf = fs.readFileSync(groups[basename][fmt]);
   const font = await parseFont(buf);
   const layout = font.toSVG(SAMPLE, SIZE, { align: "left" });
   layouts[fmt] = layout;

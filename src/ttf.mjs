@@ -1,35 +1,32 @@
-// TTF (TrueType) parser — glyf/loca outlines, gvar variations.
-// Port of Shopify/Klint FontParser, structured as a tree-shakeable ES module.
+// TrueType (TTF) parser — glyf/loca outlines (simple + composite) and gvar/fvar/avar/HVAR variations.
 //
-// Public API:
-//   parseTTF(arrayBuffer)         → font instance ({ toPaths, toSVG, toPoints, toGlyphPath, … })
-//   loadTTF(url)                  → fetch + parse
-//   default class { load, loadFromBuffer } (drop-in compatible with Klint)
+// Exports:
+//   parseTTF(buffer)              ArrayBuffer | Uint8Array → Font (sync)
+//   loadTTF(url)                  url → Promise<Font>
+//   default class TTFFontParser   { load(url), loadFromBuffer(buffer) }
+//
+// Font surface: { head, hhea, fvar?, toPaths, toSVG, toPoints, toGlyphPath }
+//   fvar (when variable): [axes, [instances]], where axes[i] = [tag, min, def, max].
+//   toGlyphPath(gid, axisValues?) returns flat opcodes in font space (y-up); see _common.mjs.
+// Scope: single SFNT only (no TTC collections, no GSUB/GPOS, no composite point-matching).
 
 import {
-  u16, i16, u32, f2dot14,
+  toBytes, i8, u16, i16, u32, f2dot14,
   parseCmap, parseFvar, parseAvar, parseHVAR,
   parseHead, parseHhea, parseMaxp, parseHmtx, parseKern,
   regionScalar, makeFont, readSfntDirectory,
 } from "./_common.mjs";
 
 // ───────────── glyf — single glyph parse ─────────────
-// Parses the simple/composite glyph at loca[idx] and returns either:
-//   { noc>0, ep, fl, xs, ys }   — simple
-//   { noc:-1, parts: [[gid, m11, m12, m21, m22, dx, dy], ...] }   — composite
+// Returns { noc > 0, ep, fl, xs, ys } for simple glyphs,
+// { noc: -1, parts: [[gid, m11, m12, m21, m22, dx, dy], ...] } for composites, or null if empty.
 function parseGlyfEntry(b, loca, glyfOff, idx) {
   if (loca[idx] === loca[idx + 1]) return null;
   let p = glyfOff + loca[idx];
-  const noc = i16(b, p); p += 2;
-  // skip xMin, yMin, xMax, yMax
-  const xMin = i16(b, p); p += 2;
-  const yMin = i16(b, p); p += 2;
-  const xMax = i16(b, p); p += 2;
-  const yMax = i16(b, p); p += 2;
-  if (xMin >= xMax || yMin >= yMax) return null;
+  const noc = i16(b, p); p += 10; // numberOfContours + xMin/yMin/xMax/yMax (8B)
+  if (noc === 0) return null;
 
   if (noc > 0) {
-    // Simple glyph
     const ep = [];
     for (let i = 0; i < noc; i++) { ep.push(u16(b, p)); p += 2; }
     const instLen = u16(b, p); p += 2;
@@ -37,7 +34,7 @@ function parseGlyfEntry(b, loca, glyfOff, idx) {
     p += instLen;
     const numPoints = ep[noc - 1] + 1;
 
-    // flags (with repeat byte)
+    // Point flags (bit 3 = repeat next byte times)
     const fl = [];
     for (let i = 0; i < numPoints; i++) {
       const f = b[p++];
@@ -51,27 +48,18 @@ function parseGlyfEntry(b, loca, glyfOff, idx) {
     const readCoords = (shortBit, sameBit) => {
       const out = [];
       for (let i = 0; i < numPoints; i++) {
-        if (fl[i] & shortBit) {
-          out.push(fl[i] & sameBit ? b[p] : -b[p]);
-          p++;
-        } else if (fl[i] & sameBit) {
-          out.push(0);
-        } else {
-          out.push(i16(b, p));
-          p += 2;
-        }
+        if (fl[i] & shortBit)      { out.push(fl[i] & sameBit ? b[p] : -b[p]); p++; }
+        else if (fl[i] & sameBit)  { out.push(0); }
+        else                       { out.push(i16(b, p)); p += 2; }
       }
-      // delta → absolute
       let acc = 0;
       for (let i = 0; i < numPoints; i++) { acc += out[i]; out[i] = acc; }
       return out;
     };
-    const xs = readCoords(2, 16);
-    const ys = readCoords(4, 32);
-    return { noc, ep, fl, xs, ys };
+    return { noc, ep, fl, xs: readCoords(2, 16), ys: readCoords(4, 32) };
   }
 
-  // Composite
+  // Composite glyph (noc < 0); only XY offset mode (flags & 2) is applied
   const parts = [];
   let flags;
   do {
@@ -80,37 +68,31 @@ function parseGlyfEntry(b, loca, glyfOff, idx) {
     p += 2;
     parts.push(part);
     let arg1, arg2;
-    if (flags & 1) {
-      arg1 = i16(b, p); p += 2;
-      arg2 = i16(b, p); p += 2;
-    } else {
-      arg1 = (b[p] << 24) >> 24; p++;
-      arg2 = (b[p] << 24) >> 24; p++;
-    }
+    if (flags & 1) { arg1 = i16(b, p); arg2 = i16(b, p + 2); p += 4; }
+    else           { arg1 = i8(b, p);  arg2 = i8(b, p + 1);  p += 2; }
     if (flags & 2) { part[5] = arg1; part[6] = arg2; }
-    if (flags & 8) { // single scale
+    if (flags & 8) {
       part[1] = part[4] = f2dot14(b, p); p += 2;
-    } else if (flags & 64) { // x/y scale
-      part[1] = f2dot14(b, p); p += 2;
-      part[4] = f2dot14(b, p); p += 2;
-    } else if (flags & 128) { // 2x2 matrix
-      part[1] = f2dot14(b, p); p += 2;
-      part[2] = f2dot14(b, p); p += 2;
-      part[3] = f2dot14(b, p); p += 2;
-      part[4] = f2dot14(b, p); p += 2;
+    } else if (flags & 64) {
+      part[1] = f2dot14(b, p); part[4] = f2dot14(b, p + 2); p += 4;
+    } else if (flags & 128) {
+      part[1] = f2dot14(b, p); part[2] = f2dot14(b, p + 2);
+      part[3] = f2dot14(b, p + 4); part[4] = f2dot14(b, p + 6); p += 8;
     }
   } while (flags & 32); // MORE_COMPONENTS
   return { noc: -1, parts };
 }
 
-// ───────────── gvar — glyph variation deltas ─────────────
-function parseGvar(b, off, sb /* signed bytes view */) {
+// ───────────── gvar — per-glyph variation tuples ─────────────
+// Per-glyph entry is `[[region, deltas, touchedPoints|null], ...]` or null when empty.
+// Deltas layout when unpacked (all points): [dx_0..dx_{N+3}, dy_0..dy_{N+3}] (includes 4 phantom points).
+function parseGvar(b, off) {
   const readF2dot14Vec = (p, n) => {
     const v = [];
     for (let i = 0; i < n; i++) v.push(f2dot14(b, p + i * 2));
     return v;
   };
-  // packed point numbers
+  // Packed point numbers (count = 0 means all points)
   const readPackedPoints = (p) => {
     let n = b[p++];
     if (!n) return [[], p];
@@ -134,13 +116,11 @@ function parseGvar(b, off, sb /* signed bytes view */) {
   const sharedCount = u16(b, p); p += 2;
   const sharedOff = u32(b, p); p += 4;
   const glyphCount = u16(b, p); p += 2;
-  const longOffsets = u16(b, p) & 1; p += 2;
+  const longOffsets = u16(b, p) & 1; p += 2; // bit 0: 0 = u16 halved (like loca), 1 = u32
   const dataOff = u32(b, p); p += 4;
   const offsets = [];
-  // short offsets are stored halved, like loca
   for (let i = 0; i <= glyphCount; i++) offsets.push(longOffsets ? u32(b, p + i * 4) : u16(b, p + i * 2) << 1);
 
-  // shared tuples
   const sharedTuples = [], sharedMin = [], sharedMax = [];
   p = off + sharedOff;
   for (let i = 0; i < sharedCount; i++) {
@@ -155,16 +135,16 @@ function parseGvar(b, off, sb /* signed bytes view */) {
     sharedMax.push(end);
   }
 
-  // per-glyph
   const out = [];
   for (let g = 0; g < glyphCount; g++) {
+    if (offsets[g] === offsets[g + 1]) { out.push(null); continue; }
     const glyphBase = off + dataOff + offsets[g];
     p = glyphBase;
     const header = u16(b, p); p += 2;
     const hasSharedPoints = header & 0x8000;
     const tupleCount = header & 0x0fff;
     const dataStart = u16(b, p); p += 2;
-    // tuple variation headers
+
     const headers = [];
     for (let t = 0; t < tupleCount; t++) {
       const variationDataSize = u16(b, p); p += 2;
@@ -172,13 +152,14 @@ function parseGvar(b, off, sb /* signed bytes view */) {
       const flags = tupleIndex & 0xf000;
       const idx = tupleIndex & 0x0fff;
       const h = [variationDataSize, idx, flags];
-      if (flags & 0x8000) { h[4] = readF2dot14Vec(p, axisCount); p += axisCount * 2; }
-      if (flags & 0x4000) {
+      if (flags & 0x8000) { h[4] = readF2dot14Vec(p, axisCount); p += axisCount * 2; } // EMBEDDED_PEAK_TUPLE
+      if (flags & 0x4000) {                                                            // INTERMEDIATE_REGION
         h[3] = readF2dot14Vec(p, axisCount); p += axisCount * 2;
         h[5] = readF2dot14Vec(p, axisCount); p += axisCount * 2;
       }
       headers.push(h);
     }
+
     const tuples = [];
     out.push(tuples);
     p = glyphBase + dataStart;
@@ -195,7 +176,6 @@ function parseGvar(b, off, sb /* signed bytes view */) {
         const r = readPackedPoints(p);
         points = r[0]; p = r[1];
       }
-      // packed deltas (until dataEnd)
       const deltas = [];
       while (p < dataEnd) {
         const ctrl = b[p++];
@@ -206,7 +186,7 @@ function parseGvar(b, off, sb /* signed bytes view */) {
           for (let k = 0; k < runLen; k++) deltas.push(i16(b, p + k * 2));
           p += runLen * 2;
         } else {
-          for (let k = 0; k < runLen; k++) deltas.push(sb[p + k]);
+          for (let k = 0; k < runLen; k++) deltas.push(i8(b, p + k));
           p += runLen;
         }
       }
@@ -222,34 +202,36 @@ function parseGvar(b, off, sb /* signed bytes view */) {
   return out;
 }
 
-// IUP — infer untouched-point deltas. Maps `deltas` over `touched` indices,
-// linearly interpolating uncovered points within each contour (delimited by `endPts`).
+// IUP (Interpolate Untouched Points): expands sparse `deltas` over sorted `touched` indices
+// to full per-point deltas using un-varied base coordinates (`baseX`, `baseY`) per contour.
 function inferDeltas(deltas, touched, baseX, baseY, endPts) {
   const numPoints = baseX.length;
   const merged = new Array(numPoints * 2 + 8).fill(0);
   const T = touched.length;
   for (let i = 0; i < numPoints; i++) {
-    const t = touched.indexOf(i);
-    if (t !== -1) {
-      merged[i] = deltas[t];
-      merged[numPoints + 4 + i] = deltas[T + t];
+    const ti = touched.indexOf(i);
+    if (ti !== -1) {
+      merged[i] = deltas[ti];
+      merged[numPoints + 4 + i] = deltas[T + ti];
       continue;
     }
-    // find contour bounds
     let c = 0;
     while (endPts[c] < i) c++;
     const lo = c ? endPts[c - 1] + 1 : 0;
     const hi = endPts[c];
-    let prev = -1, next = -1;
+    // Find nearest touched points before/after i within contour [lo..hi], wrapping around ends.
+    let first = -1, last = -1, prev = -1, next = -1;
     for (let k = 0; k < T; k++) {
       const tp = touched[k];
-      if (tp >= lo && tp <= hi && tp < numPoints) {
-        if (tp < i) prev = k;
-        else if (i < tp && next < 0) next = k;
-        if (prev < 0) prev = k;
-        if (next < 0) next = k;
-      }
+      if (tp < lo || tp > hi || tp >= numPoints) continue;
+      if (first < 0) first = k;
+      last = k;
+      if (tp < i) prev = k;
+      else if (next < 0) next = k;
     }
+    if (first < 0) continue; // untouched contour → deltas stay 0
+    if (prev < 0) prev = last;
+    if (next < 0) next = first;
     for (let axis = 0; axis < 2; axis++) {
       const coords = axis ? baseY : baseX;
       const off = axis * T;
@@ -259,9 +241,9 @@ function inferDeltas(deltas, touched, baseX, baseY, endPts) {
       const da = deltas[off + prev];
       const db = deltas[off + next];
       let d;
-      if (a === b)             d = da === db ? da : 0;
-      else if (v <= Math.min(a, b))  d = a < b ? da : db;
-      else if (Math.max(a, b) <= v)  d = a < b ? db : da;
+      if (a === b)                  d = da === db ? da : 0;
+      else if (v <= Math.min(a, b)) d = a < b ? da : db;
+      else if (v >= Math.max(a, b)) d = a < b ? db : da;
       else { const t = (v - a) / (b - a); d = t * db + (1 - t) * da; }
       merged[axis ? numPoints + 4 + i : i] = d;
     }
@@ -269,7 +251,7 @@ function inferDeltas(deltas, touched, baseX, baseY, endPts) {
   return merged;
 }
 
-// ───────────── recursive glyph builder (composites) ─────────────
+// ───────────── recursive glyph builder (simple + composites) ─────────────
 function buildGlyph(gid, font, out, normCoords) {
   let g = font._gl[gid];
   if (g === undefined) g = font._gl[gid] = parseGlyfEntry(font._data, font.loca, font._goff, gid);
@@ -286,7 +268,8 @@ function buildGlyph(gid, font, out, normCoords) {
         let deltas = tuples[i][1];
         const points = tuples[i][2];
         if (points) {
-          deltas = tuples[i][1] = inferDeltas(deltas, points, xs, ys, g.ep);
+          // Always interpolate against un-varied base coords (g.xs, g.ys) before caching.
+          deltas = tuples[i][1] = inferDeltas(deltas, points, g.xs, g.ys, g.ep);
           tuples[i][2] = null;
         }
         if (deltas.length === xs.length * 2 + 8) {
@@ -297,7 +280,7 @@ function buildGlyph(gid, font, out, normCoords) {
         }
       }
     }
-    // emit path commands per contour
+    // Emit opcodes per contour (implied on-curve midpoints between adjacent off-curve points)
     for (let c = 0; c < g.noc; c++) {
       const start = c ? g.ep[c - 1] + 1 : 0;
       const end = g.ep[c];
@@ -325,7 +308,6 @@ function buildGlyph(gid, font, out, normCoords) {
       out.push(3);
     }
   } else {
-    // composite
     const parts = g.parts;
     const dx = new Array(parts.length).fill(0);
     const dy = new Array(parts.length).fill(0);
@@ -338,10 +320,13 @@ function buildGlyph(gid, font, out, normCoords) {
         const points = tuples[i][2];
         if (points) {
           for (let k = 0; k < points.length; k++) {
-            dx[points[k]] += s * deltas[0];
-            dy[points[k]] += s * deltas[parts.length];
+            const idx = points[k];
+            if (idx < parts.length) {
+              dx[idx] += s * deltas[k];
+              dy[idx] += s * deltas[points.length + k];
+            }
           }
-        } else {
+        } else if (deltas.length >= parts.length * 2 + 8) {
           for (let k = 0; k < parts.length; k++) {
             dx[k] += s * deltas[k];
             dy[k] += s * deltas[k + parts.length + 4];
@@ -355,18 +340,13 @@ function buildGlyph(gid, font, out, normCoords) {
       buildGlyph(part[0], font, sub, normCoords);
       const m11 = part[1], m12 = part[2], m21 = part[3], m22 = part[4];
       const tx = part[5] + dx[i], ty = part[6] + dy[i];
-      let k = 0;
-      while (k < sub.length) {
+      for (let k = 0; k < sub.length;) {
         const op = sub[k];
-        if (op === 3)      { out.push(3); k++; }
-        else if (op < 2)   { out.push(op,
-          sub[k+1] * m11 + sub[k+2] * m21 + tx,
-          sub[k+1] * m12 + sub[k+2] * m22 + ty); k += 3; }
-        else               { out.push(2,
-          sub[k+1] * m11 + sub[k+2] * m21 + tx,
-          sub[k+1] * m12 + sub[k+2] * m22 + ty,
-          sub[k+3] * m11 + sub[k+4] * m21 + tx,
-          sub[k+3] * m12 + sub[k+4] * m22 + ty); k += 5; }
+        if (op === 3)    { out.push(3); k++; }
+        else if (op < 2) { out.push(op, sub[k + 1] * m11 + sub[k + 2] * m21 + tx, sub[k + 1] * m12 + sub[k + 2] * m22 + ty); k += 3; }
+        else             { out.push(2,
+          sub[k + 1] * m11 + sub[k + 2] * m21 + tx, sub[k + 1] * m12 + sub[k + 2] * m22 + ty,
+          sub[k + 3] * m11 + sub[k + 4] * m21 + tx, sub[k + 3] * m12 + sub[k + 4] * m22 + ty); k += 5; }
       }
     }
   }
@@ -378,15 +358,15 @@ function getGlyph(font, gid, normCoords) {
   return out;
 }
 
-// ───────────── parser entry point ─────────────
+// ───────────── entry points ─────────────
 export function parseTTF(buffer) {
-  const data = new Uint8Array(buffer);
-  const sb = new Int8Array(buffer);
+  const data = toBytes(buffer);
   const { tables } = readSfntDirectory(data);
+  if (!tables.head || !tables.glyf) throw new Error("TTF: missing required head/glyf tables");
   const font = { _data: data, _ix: 0, _gl: {} };
 
   let t;
-  if ((t = tables.head)) font.head = parseHead(data, t[0]);
+  font.head = parseHead(data, tables.head[0]);
   if ((t = tables.maxp)) font._nG = parseMaxp(data, t[0]);
   if ((t = tables.hhea)) font.hhea = parseHhea(data, t[0]);
   if ((t = tables.hmtx)) font.hmtx = parseHmtx(data, t[0], font.hhea.nHM, font._nG);
@@ -398,11 +378,11 @@ export function parseTTF(buffer) {
   }
   if ((t = tables.cmap)) font.cmap = parseCmap(data, t[0], t[1]);
   if ((t = tables.kern)) font.kern = parseKern(data, t[0]);
-  if ((t = tables.glyf)) font._goff = t[0];
+  font._goff = tables.glyf[0];
   if ((t = tables.fvar)) font.fvar = parseFvar(data, t[0]);
   if ((t = tables.avar)) font.avar = parseAvar(data, t[0]);
-  if ((t = tables.gvar)) font.gvar = parseGvar(data, t[0], sb);
-  if ((t = tables.HVAR)) font.HVAR = parseHVAR(data, t[0], sb);
+  if ((t = tables.gvar)) font.gvar = parseGvar(data, t[0]);
+  if ((t = tables.HVAR)) font.HVAR = parseHVAR(data, t[0]);
 
   return makeFont(font, getGlyph);
 }

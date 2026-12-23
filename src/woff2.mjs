@@ -1,30 +1,23 @@
-// WOFF2 parser.
+// WOFF2 parser — brotli decode + glyf/loca/hmtx transform reconstruction → SFNT → ttf.mjs or otf.mjs.
 //
-// Differences from WOFF:
-//   • whole-stream brotli compression (vs per-table zlib)
-//   • the glyf+loca tables can be replaced by a custom 7-stream "transform"
-//     that needs reconstruction.
+// Exports:
+//   decompressWOFF2(buffer, opts?)   ArrayBuffer | Uint8Array → Promise<{ flavor: 'ttf'|'otf', sfnt: ArrayBuffer }>
+//   parseWOFF2(buffer, opts?)        ArrayBuffer | Uint8Array → Promise<Font>
+//   loadWOFF2(url, opts?)            url → Promise<Font>
+//   default class WOFF2FontParser    { load(url, opts?), loadFromBuffer(buffer, opts?) }
 //
-// We expose `decompressWOFF2(buffer)` returning a regular SFNT ArrayBuffer, and
-// a high-level `parseWOFF2` that auto-delegates to TTF / OTF.
-//
-// Brotli decoder, in order:
-//   1. `{ brotli: fn }` passed to parseWOFF2() — fn(Uint8Array) → Uint8Array | Promise
-//   2. DecompressionStream('brotli')          — recent Node (24 verified); browsers don't ship it
-//                                               yet (not in Chrome 156), so browsers
-//                                               need (1), e.g. a wasm decoder
-//   3. node:zlib.brotliDecompressSync         — older Node
-//   4. throws
-//
-// `parseWOFF2` is async.
+// Brotli decoder resolution order (`opts.brotli`):
+//   1. opts.brotli(Uint8Array) → Uint8Array | Promise<Uint8Array>  (required in browsers)
+//   2. DecompressionStream('brotli')                               (Node 24+; not in browsers yet)
+//   3. node:zlib.brotliDecompressSync                              (older Node)
+//   4. rejects with an actionable Error (underlying cause on `.cause`)
 
-import { u16, u32, inflate, buildSfnt } from "./_common.mjs";
+import { toBytes, u16, i16, u32, inflate, buildSfnt } from "./_common.mjs";
 
-// ───────────── header / signature ─────────────
 const WOFF2_SIG  = 0x774f4632; // "wOF2"
 const OTF_FLAVOR = 0x4f54544f; // "OTTO"
 
-// Known WOFF2 table tags (index 0..62; 63 = full-tag follows).
+// WOFF2 known table tags (index 0..62; 63 = literal 4-byte tag follows).
 const KNOWN_TAGS = [
   "cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post",
   "cvt ", "fpgm", "glyf", "loca", "prep", "CFF ", "VORG", "EBDT",
@@ -37,8 +30,7 @@ const KNOWN_TAGS = [
 ];
 
 // ───────────── platform brotli ─────────────
-// Built-ins on Node 20.16+ need no import. The opaque dynamic import is the older-Node
-// fallback; a literal import("node:zlib") would make browser bundlers try to resolve it.
+// Dynamic Function avoids static bundler resolution of node:zlib in browser builds.
 const loadNodeZlib = () =>
   process.getBuiltinModule?.("node:zlib") ?? new Function("return import('node:zlib')")();
 
@@ -56,13 +48,13 @@ async function brotliDecompress(bytes, custom) {
   );
 }
 
-// ───────────── small varint readers ─────────────
+// ───────────── varint stream reader ─────────────
 class Reader {
   constructor(b, off = 0) { this.b = b; this.p = off; }
   u8()  { return this.b[this.p++]; }
   u16() { const v = u16(this.b, this.p); this.p += 2; return v; }
   u32() { const v = u32(this.b, this.p); this.p += 4; return v; }
-  base128() { // 1–5 bytes, MSB = continuation, 7 bits per byte (big-endian).
+  base128() { // 1–5 bytes, MSB = continuation, 7 bits/byte (big-endian)
     let v = 0;
     for (let i = 0; i < 5; i++) {
       const b = this.b[this.p++];
@@ -71,7 +63,7 @@ class Reader {
     }
     throw new Error("WOFF2: UIntBase128 too long");
   }
-  u255_16() { // 1–3 bytes
+  u255_16() { // 255UInt16 (1–3 bytes)
     const c = this.b[this.p++];
     if (c === 253)      { const v = u16(this.b, this.p); this.p += 2; return v; }
     else if (c === 254) return this.b[this.p++] + 506;
@@ -80,9 +72,8 @@ class Reader {
   }
 }
 
-// ───────────── triplet decoding (WOFF2 §5.2) ─────────────
-// Flag `f` (0..127) selects how many coordinate bytes follow and how to build (dx, dy).
-// dx takes its sign from bit 0 of f, dy from bit 1 (bit 0 for the dy-only flags 0..9).
+// ───────────── WOFF2 §5.2 coordinate triplet decoding ─────────────
+// Flag `f` (0..127, bit 7 onCurve stripped): bit 0 = dx sign (or dy for 0..9), bit 1 = dy sign.
 const sgn = (f, k, v) => (f >> k & 1 ? v : -v);
 function readTriplet(gS, f) {
   const { b, p } = gS;
@@ -107,60 +98,54 @@ function readTriplet(gS, f) {
     dx = sgn(f, 0, (b[p] << 8) + b[p + 1]);
     dy = sgn(f, 1, (b[p + 2] << 8) + b[p + 3]);
   }
-  gS.p += n; // the flag byte was already consumed
+  gS.p += n;
   return [dx, dy];
 }
 
-// ───────────── glyf/loca transform reconstructor ─────────────
+// ───────────── WOFF2 §5.1 glyf/loca transform reconstruction ─────────────
 function reconstructGlyf(transformed) {
   const r = new Reader(transformed);
-  /* reserved */ r.u16();
-  r.u16(); // optionFlags
-  const numGlyphs       = r.u16();
-  const indexFormat     = r.u16();
-  const nContourSize    = r.u32();
-  const nPointsSize     = r.u32();
-  const flagSize        = r.u32();
-  const glyphSize       = r.u32();
-  const compositeSize   = r.u32();
-  const bboxSize        = r.u32();
-  const instrSize       = r.u32();
+  r.u16(); r.u16(); // reserved, optionFlags (OVERLAP_SIMPLE_BITMAP lives after instructionStream)
+  const numGlyphs     = r.u16();
+  const indexFormat   = r.u16();
+  const nContourSize  = r.u32();
+  const nPointsSize   = r.u32();
+  const flagSize      = r.u32();
+  const glyphSize     = r.u32();
+  const compositeSize = r.u32();
+  const bboxSize      = r.u32();
+  const instrSize     = r.u32();
 
   let p = r.p;
-  const nContourStream  = transformed.subarray(p, p + nContourSize);  p += nContourSize;
-  const nPointsStream   = transformed.subarray(p, p + nPointsSize);   p += nPointsSize;
-  const flagStream      = transformed.subarray(p, p + flagSize);      p += flagSize;
-  const glyphStream     = transformed.subarray(p, p + glyphSize);     p += glyphSize;
-  const compositeStream = transformed.subarray(p, p + compositeSize); p += compositeSize;
-  const bboxBitmapSize  = ((numGlyphs + 31) >>> 5) * 4;
-  const bboxBitmap      = transformed.subarray(p, p + bboxBitmapSize); p += bboxBitmapSize;
-  const bboxStream      = transformed.subarray(p, p + bboxSize - bboxBitmapSize); p += bboxSize - bboxBitmapSize;
-  const instructionStream = transformed.subarray(p, p + instrSize);   p += instrSize;
-
-  // optionFlags bit 0 = OVERLAP_SIMPLE_BITMAP. Instructions are always present in
-  // the stream; their presence per-glyph is signalled by the instruction-length
-  // value in glyphStream (which can be 0).
+  const nContourStream    = transformed.subarray(p, p + nContourSize);  p += nContourSize;
+  const nPointsStream     = transformed.subarray(p, p + nPointsSize);   p += nPointsSize;
+  const flagStream        = transformed.subarray(p, p + flagSize);      p += flagSize;
+  const glyphStream       = transformed.subarray(p, p + glyphSize);     p += glyphSize;
+  const compositeStream   = transformed.subarray(p, p + compositeSize); p += compositeSize;
+  const bboxBitmapSize    = ((numGlyphs + 31) >>> 5) * 4;
+  const bboxBitmap        = transformed.subarray(p, p + bboxBitmapSize); p += bboxBitmapSize;
+  const bboxStream        = transformed.subarray(p, p + bboxSize - bboxBitmapSize); p += bboxSize - bboxBitmapSize;
+  const instructionStream = transformed.subarray(p, p + instrSize);
 
   const nP = new Reader(nPointsStream);
   const gS = new Reader(glyphStream);
   const cS = new Reader(compositeStream);
   let flagP = 0, instrP = 0, bboxP = 0;
 
-  const glyphBytes = []; // Uint8Array per glyph
-
-  const readI16 = (s, o) => (s[o] << 24 >> 16) | s[o + 1];
+  const glyphBytes = [];
+  const xMins = new Int16Array(numGlyphs);
 
   for (let gid = 0; gid < numGlyphs; gid++) {
-    const nContours = readI16(nContourStream, gid * 2);
+    const nContours = i16(nContourStream, gid * 2);
     const hasBbox = (bboxBitmap[gid >>> 3] >> (7 - (gid & 7))) & 1;
 
     if (nContours === 0) {
+      if (hasBbox) bboxP += 8;
       glyphBytes.push(new Uint8Array(0));
       continue;
     }
 
     if (nContours > 0) {
-      // Simple glyph
       const endPts = new Uint16Array(nContours);
       let totalPts = 0;
       for (let c = 0; c < nContours; c++) {
@@ -175,27 +160,26 @@ function reconstructGlyf(transformed) {
       const ttfFlags = new Uint8Array(totalPts);
       for (let i = 0; i < totalPts; i++) {
         const f = flagsRaw[i];
-        const onCurve = (f & 0x80) === 0;
         const [dx, dy] = readTriplet(gS, f & 0x7f);
         xs[i] = dx; ys[i] = dy;
-        ttfFlags[i] = onCurve ? 1 : 0;
+        ttfFlags[i] = (f & 0x80) === 0 ? 1 : 0;
       }
       const instLen = gS.u255_16();
       const instr = instructionStream.subarray(instrP, instrP + instLen);
       instrP += instLen;
 
-      glyphBytes.push(buildSimpleGlyph(
+      const entry = buildSimpleGlyph(
         nContours, endPts, ttfFlags, xs, ys, instLen, instr,
         hasBbox ? bboxStream.subarray(bboxP, bboxP + 8) : null,
-      ));
+      );
+      xMins[gid] = i16(entry, 2);
+      glyphBytes.push(entry);
       if (hasBbox) bboxP += 8;
     } else {
-      // Composite glyph
       const startP = cS.p;
       let haveInstructions = false;
       while (true) {
-        const flags = u16(cS.b, cS.p); cS.p += 2;
-        cS.p += 2; // glyphIndex
+        const flags = u16(cS.b, cS.p); cS.p += 4; // flags + glyphIndex
         cS.p += (flags & 0x0001) ? 4 : 2;
         if      (flags & 0x0008) cS.p += 2;
         else if (flags & 0x0040) cS.p += 4;
@@ -210,16 +194,18 @@ function reconstructGlyf(transformed) {
         compInstrBytes = instructionStream.subarray(instrP, instrP + compInstrLen);
         instrP += compInstrLen;
       }
-      glyphBytes.push(buildCompositeGlyph(
+      const entry = buildCompositeGlyph(
         compositeStream.subarray(startP, compEnd),
         compInstrLen, compInstrBytes,
         hasBbox ? bboxStream.subarray(bboxP, bboxP + 8) : null,
-      ));
+      );
+      xMins[gid] = i16(entry, 2);
+      glyphBytes.push(entry);
       if (hasBbox) bboxP += 8;
     }
   }
 
-  // Concatenate into glyf with 4-byte alignment per glyph; build loca.
+  // Pack glyphs with 4-byte alignment; promote 16-bit loca → 32-bit if 16-bit deltas pushed glyf > 131,070 B.
   let totalLen = 0;
   const offsets = new Array(numGlyphs + 1);
   for (let i = 0; i < numGlyphs; i++) {
@@ -230,13 +216,14 @@ function reconstructGlyf(transformed) {
   const glyf = new Uint8Array(totalLen);
   for (let i = 0; i < numGlyphs; i++) glyf.set(glyphBytes[i], offsets[i]);
 
+  const actualFmt = indexFormat === 0 && totalLen > 0x1fffe ? 1 : indexFormat;
   let loca;
-  if (indexFormat === 0) {
+  if (actualFmt === 0) {
     loca = new Uint8Array((numGlyphs + 1) * 2);
     for (let i = 0; i <= numGlyphs; i++) {
       const v = offsets[i] >>> 1;
-      loca[i * 2]     = (v >>> 8) & 0xff;
-      loca[i * 2 + 1] =  v        & 0xff;
+      loca[i * 2] = (v >>> 8) & 0xff;
+      loca[i * 2 + 1] = v & 0xff;
     }
   } else {
     loca = new Uint8Array((numGlyphs + 1) * 4);
@@ -248,79 +235,63 @@ function reconstructGlyf(transformed) {
       loca[i * 4 + 3] =  v         & 0xff;
     }
   }
-  return { glyf, loca, indexFormat };
+  return { glyf, loca, indexFormat: actualFmt, xMins };
 }
 
-// ───────────── glyph-byte builders (output is a regular `glyf` entry) ─────────────
+// ───────────── SFNT glyf entry writers ─────────────
+// Writes uncompressed flags + 16-bit signed deltas (simple, valid TTF; loca promotion handles size growth).
 function buildSimpleGlyph(nContours, endPts, flags, xs, ys, instLen, instr, bboxBytes) {
-  // Bbox: prefer the explicit one from bboxStream when provided.
   let xMin, yMin, xMax, yMax;
-  const readI16 = (s, o) => (s[o] << 24 >> 16) | s[o + 1];
   if (bboxBytes) {
-    xMin = readI16(bboxBytes, 0); yMin = readI16(bboxBytes, 2);
-    xMax = readI16(bboxBytes, 4); yMax = readI16(bboxBytes, 6);
+    xMin = i16(bboxBytes, 0); yMin = i16(bboxBytes, 2);
+    xMax = i16(bboxBytes, 4); yMax = i16(bboxBytes, 6);
+  } else if (xs.length === 0) {
+    xMin = yMin = xMax = yMax = 0;
   } else {
     let acc = 0; xMin = +Infinity; xMax = -Infinity;
-    for (let i = 0; i < xs.length; i++) {
-      acc += xs[i]; if (acc < xMin) xMin = acc; if (acc > xMax) xMax = acc;
-    }
+    for (let i = 0; i < xs.length; i++) { acc += xs[i]; if (acc < xMin) xMin = acc; if (acc > xMax) xMax = acc; }
     acc = 0; yMin = +Infinity; yMax = -Infinity;
-    for (let i = 0; i < ys.length; i++) {
-      acc += ys[i]; if (acc < yMin) yMin = acc; if (acc > yMax) yMax = acc;
-    }
-    if (xs.length === 0) xMin = yMin = xMax = yMax = 0;
+    for (let i = 0; i < ys.length; i++) { acc += ys[i]; if (acc < yMin) yMin = acc; if (acc > yMax) yMax = acc; }
   }
 
-  // Encoding strategy: emit flags raw (no repeat compression), x/y as full 16-bit signed
-  // deltas. This is valid TTF, slightly larger than optimal, but trivial to write.
   const total = xs.length;
-  const size = 10 + nContours * 2 + 2 + instLen + total + total * 2 + total * 2;
-  const out = new Uint8Array(size);
+  const out = new Uint8Array(12 + nContours * 2 + instLen + total * 5);
   let p = 0;
   const wI16 = v => { out[p++] = (v >>> 8) & 0xff; out[p++] = v & 0xff; };
   wI16(nContours); wI16(xMin); wI16(yMin); wI16(xMax); wI16(yMax);
   for (let i = 0; i < nContours; i++) wI16(endPts[i]);
   wI16(instLen);
   if (instLen) { out.set(instr, p); p += instLen; }
-  // Flags: keep only the on-curve bit. Spec for the "flags" field has bit 0 = on-curve.
   for (let i = 0; i < total; i++) out[p++] = flags[i] & 1;
   for (let i = 0; i < total; i++) wI16(xs[i] & 0xffff);
   for (let i = 0; i < total; i++) wI16(ys[i] & 0xffff);
-  return out.subarray(0, p);
+  return out;
 }
 
 function buildCompositeGlyph(componentBytes, instLen, instrBytes, bboxBytes) {
-  let xMin = 0, yMin = 0, xMax = 0, yMax = 0;
-  if (bboxBytes) {
-    const readI16 = (s, o) => (s[o] << 24 >> 16) | s[o + 1];
-    xMin = readI16(bboxBytes, 0); yMin = readI16(bboxBytes, 2);
-    xMax = readI16(bboxBytes, 4); yMax = readI16(bboxBytes, 6);
-  }
-  const totalLen = 10 + componentBytes.length + (instLen ? 2 + instLen : 0);
-  const out = new Uint8Array(totalLen);
+  const xMin = bboxBytes ? i16(bboxBytes, 0) : 0;
+  const yMin = bboxBytes ? i16(bboxBytes, 2) : 0;
+  const xMax = bboxBytes ? i16(bboxBytes, 4) : 0;
+  const yMax = bboxBytes ? i16(bboxBytes, 6) : 0;
+  const out = new Uint8Array(10 + componentBytes.length + (instLen ? 2 + instLen : 0));
   let p = 0;
   const wI16 = v => { out[p++] = (v >>> 8) & 0xff; out[p++] = v & 0xff; };
-  wI16(-1);
-  wI16(xMin); wI16(yMin); wI16(xMax); wI16(yMax);
+  wI16(-1); wI16(xMin); wI16(yMin); wI16(xMax); wI16(yMax);
   out.set(componentBytes, p); p += componentBytes.length;
-  if (instLen) {
-    wI16(instLen);
-    out.set(instrBytes, p); p += instLen;
-  }
+  if (instLen) { wI16(instLen); out.set(instrBytes, p); }
   return out;
 }
 
 // ───────────── WOFF2 → SFNT ─────────────
 export async function decompressWOFF2(buffer, opts = {}) {
-  const b = new Uint8Array(buffer);
+  const b = toBytes(buffer);
   if (u32(b, 0) !== WOFF2_SIG) throw new Error("WOFF2: bad signature");
   const flavorRaw = u32(b, 4);
   const numTables = u16(b, 12);
   const totalCompressedSize = u32(b, 20);
 
-  // ── parse table directory ──
   const r = new Reader(b, 48);
-  const dir = []; // { tag, origLen, transLen, transformed }
+  const dir = [];
   for (let i = 0; i < numTables; i++) {
     const flags = r.u8();
     const tagIdx = flags & 0x3f;
@@ -329,43 +300,63 @@ export async function decompressWOFF2(buffer, opts = {}) {
       : KNOWN_TAGS[tagIdx];
     const transformVersion = (flags >> 6) & 0x3;
     const origLen = r.base128();
-    let transLen = origLen;
-    let transformed;
-    if (tag === "glyf" || tag === "loca") {
-      transformed = transformVersion === 0;          // 0 = transformed, 3 = identity
-    } else {
-      transformed = transformVersion !== 0;          // non-glyf default = no transform
-    }
-    if (transformed) transLen = r.base128();
+    // Spec quirk: for glyf/loca, transformVersion 0 = transformed and 3 = identity;
+    // for all other tables (e.g. hmtx), 0 = identity and non-zero = transformed.
+    const transformed = (tag === "glyf" || tag === "loca")
+      ? transformVersion === 0
+      : transformVersion !== 0;
+    const transLen = transformed ? r.base128() : origLen;
     dir.push({ tag, origLen, transLen, transformed });
   }
 
-  // ── decompress brotli stream ──
-  const compressedBytes = b.subarray(r.p, r.p + totalCompressedSize);
-  const decompressed = await brotliDecompress(compressedBytes, opts.brotli);
+  const decompressed = await brotliDecompress(b.subarray(r.p, r.p + totalCompressedSize), opts.brotli);
 
-  // ── slice tables in directory order ──
   const rawTables = {};
   let cursor = 0;
   for (const e of dir) {
-    rawTables[e.tag] = {
-      data: decompressed.subarray(cursor, cursor + e.transLen),
-      transformed: e.transformed,
-      origLen: e.origLen,
-    };
+    rawTables[e.tag] = { data: decompressed.subarray(cursor, cursor + e.transLen), transformed: e.transformed };
     cursor += e.transLen;
   }
 
-  // ── un-transform glyf+loca ──
+  // Reconstruct glyf + loca (and keep head.indexToLocFormat in sync if loca was promoted to 32-bit)
+  let xMins = null;
   if (rawTables.glyf?.transformed) {
-    const { glyf, loca } = reconstructGlyf(rawTables.glyf.data);
-    rawTables.glyf = { data: glyf, transformed: false, origLen: glyf.length };
-    rawTables.loca = { data: loca, transformed: false, origLen: loca.length };
+    const rec = reconstructGlyf(rawTables.glyf.data);
+    xMins = rec.xMins;
+    rawTables.glyf = { data: rec.glyf, transformed: false };
+    rawTables.loca = { data: rec.loca, transformed: false };
+    if (rec.indexFormat === 1 && rawTables.head && i16(rawTables.head.data, 50) === 0) {
+      const head = new Uint8Array(rawTables.head.data);
+      head[50] = 0; head[51] = 1;
+      rawTables.head = { data: head, transformed: false };
+    }
   } else if (rawTables.loca?.transformed) {
     rawTables.loca = { ...rawTables.loca, transformed: false };
   }
 
-  // ── build SFNT ── (anything that isn't "OTTO" is treated as TrueType)
+  // Reconstruct transformed hmtx (WOFF2 §5.4): bit 0 = proportional lsb omitted, bit 1 = monospace lsb omitted
+  if (rawTables.hmtx?.transformed && rawTables.hhea && rawTables.maxp) {
+    const src = rawTables.hmtx.data;
+    const nHM = u16(rawTables.hhea.data, 34);
+    const nG = u16(rawTables.maxp.data, 4);
+    const hmtx = new Uint8Array(nHM * 4 + Math.max(0, nG - nHM) * 2);
+    const flags = src[0];
+    let sp = 1;
+    for (let i = 0; i < nHM; i++) { hmtx[i * 4] = src[sp++]; hmtx[i * 4 + 1] = src[sp++]; }
+    for (let i = 0; i < nHM; i++) {
+      const v = (flags & 1) ? (xMins?.[i] ?? 0) : ((src[sp++] << 8) | src[sp++]);
+      hmtx[i * 4 + 2] = (v >>> 8) & 0xff;
+      hmtx[i * 4 + 3] = v & 0xff;
+    }
+    for (let i = nHM; i < nG; i++) {
+      const v = (flags & 2) ? (xMins?.[i] ?? 0) : ((src[sp++] << 8) | src[sp++]);
+      const o = nHM * 4 + (i - nHM) * 2;
+      hmtx[o] = (v >>> 8) & 0xff;
+      hmtx[o + 1] = v & 0xff;
+    }
+    rawTables.hmtx = { data: hmtx, transformed: false };
+  }
+
   const tables = Object.entries(rawTables).map(([tag, t]) => ({ tag, data: t.data }));
   return {
     flavor: flavorRaw === OTF_FLAVOR ? "otf" : "ttf",
@@ -375,12 +366,9 @@ export async function decompressWOFF2(buffer, opts = {}) {
 
 export async function parseWOFF2(buffer, opts = {}) {
   const { flavor, sfnt } = await decompressWOFF2(buffer, opts);
-  if (flavor === "otf") {
-    const { parseOTF } = await import("./otf.mjs");
-    return parseOTF(sfnt);
-  }
-  const { parseTTF } = await import("./ttf.mjs");
-  return parseTTF(sfnt);
+  return flavor === "otf"
+    ? (await import("./otf.mjs")).parseOTF(sfnt)
+    : (await import("./ttf.mjs")).parseTTF(sfnt);
 }
 
 export const loadWOFF2 = (url, opts) =>

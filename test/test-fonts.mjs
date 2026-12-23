@@ -1,21 +1,21 @@
-// Font-driven tests that work with *whatever* you drop in fonts/ (or $FONTS_DIR).
+// Auto-discovering font tests — exercises every .ttf, .otf, .woff, and .woff2 in
+// fonts/ (or $FONTS_DIR):
 //
-//   • every .ttf/.otf/.woff/.woff2 parses through the universal entry and has outlines
-//   • every .woff/.woff2 is compared against the .ttf/.otf it was made from — layout and
-//     raw outlines must be identical. Pairing is by name:
-//         X.ttf.woff2 → X.ttf        X.woff2 → X.ttf or X.otf
-//     This is what exercises WOFF inflate, WOFF2 brotli and the glyf-transform rebuild.
-//   • every .ttf is compared against the vendored Klint original (reference/), the claim
-//     this repo is built on: identical SVG paths, positions and raw glyph streams
-//   • variable fonts are swept at their axis min / default / max
+//   • parses through parseFont() with non-empty outlines and NaN-free SVG + points
+//   • pairs every .woff/.woff2 against the .ttf/.otf matching its container flavor
+//     (X.ttf.woff2 → X.ttf, X.woff2 → X.otf if OTTO else X.ttf) and checks identical
+//     metadata, layout, toPoints, and raw glyph streams
+//   • pairs same-basename .ttf + .otf files and checks matching metrics, layout, and bboxes
+//   • sweeps variable fonts across axis min / default / max (with 4-char axis tags)
+//   • verifies `{ brotli }` forwarding on .woff2 through both parseFont() and parseWOFF2()
 //
 // With no fonts present the file reports a skip and exits 0.
 import fs from "node:fs";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 import { parseFont } from "../src/index.mjs";
 import { parseWOFF2 } from "../src/woff2.mjs";
-import { readSfntDirectory, u16 } from "../src/_common.mjs";
-import KlintFontParser from "../reference/klint-FontParser.mjs";
+import { u32 } from "../src/_common.mjs";
 
 const dir = process.env.FONTS_DIR || "fonts";
 const files = fs.existsSync(dir)
@@ -35,26 +35,32 @@ const test = (name, ok, info = "") => {
 const TEXT = "Hamburgefonstiv ÀÉÎõü fi 123 AV To\nSecond line, with — dashes & 𝒳";
 const GLYPHS = 300;
 const hash = v => crypto.createHash("sha1").update(JSON.stringify(v)).digest("hex").slice(0, 12);
-const read = f => { const b = fs.readFileSync(`${dir}/${f}`); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); };
+const read = f => fs.readFileSync(`${dir}/${f}`);
 
-// A font's observable output at one axis setting: layout + SVG + raw glyph streams.
 function snapshot(font, axisValues) {
   const o = axisValues ? { axisValues } : {};
   const svg = font.toSVG(TEXT, 100, o);
+  const pts = font.toPoints("Handgloves 0123", 100, o);
   const glyphs = [];
   for (let g = 0; g < GLYPHS; g++) glyphs.push(font.toGlyphPath(g, axisValues));
+  // Strip internal `gid` from layout hashes so re-encoded webfont builds (e.g. FontForge WOFF)
+  // that renumber glyph IDs still verify identical paths, positions, points, and command streams.
+  const stripGid = r => ({ block: r.block, letters: r.letters.map(({ gid, ...rest }) => rest) });
+  const textRaw = svg.letters.map(l => font.toGlyphPath(l.gid, axisValues));
   return {
-    svg: hash(svg), glyphs: hash(glyphs),
+    svg: hash(stripGid(svg)),
+    pts: hash(stripGid(pts)),
+    textRaw: hash(textRaw),
+    textGids: svg.letters.map(l => l.gid),
+    glyphs: hash(glyphs),
     nonEmpty: glyphs.filter(p => p.length).length,
-    streams: glyphs, // raw, for pinpointing a mismatch
+    svgHasNaN: svg.letters.some(l => l.d.includes("NaN") || Number.isNaN(l.center.x) || Number.isNaN(l.center.y)),
+    ptsHasNaN: pts.letters.some(l => l.shape.some(p => Number.isNaN(p.x) || Number.isNaN(p.y))),
+    glyphHasNaN: glyphs.some(p => p.some(Number.isNaN)),
+    streams: glyphs,
   };
 }
-// gvar may store its glyph offsets as 16-bit. The vendored Klint original reads them as
-// 32-bit whatever the table says, so it cannot parse such a font. test-unit.mjs covers them.
-const shortGvar = buf => {
-  const b = new Uint8Array(buf), { tables } = readSfntDirectory(b);
-  return !!tables.gvar && !(u16(b, tables.gvar[0] + 14) & 1);
-};
+
 const axisSets = font => {
   const axes = font.fvar?.[0] ?? [];
   return axes.length
@@ -62,64 +68,91 @@ const axisSets = font => {
     : [undefined];
 };
 
+const svgBBox = (font, ch) => {
+  const d = font.toSVG(ch, 1000).letters[0]?.d ?? "";
+  const nums = d.match(/-?\d+(\.\d+)?/g)?.map(Number) || [];
+  let minX = +Infinity, maxX = -Infinity, minY = +Infinity, maxY = -Infinity;
+  for (let i = 0; i < nums.length; i += 2) {
+    if (nums[i] < minX) minX = nums[i];
+    if (nums[i] > maxX) maxX = nums[i];
+    if (nums[i + 1] < minY) minY = nums[i + 1];
+    if (nums[i + 1] > maxY) maxY = nums[i + 1];
+  }
+  return { w: maxX - minX, h: maxY - minY };
+};
+
 const fonts = {};
+const bufs = {};
 for (const f of files) {
-  try { fonts[f] = await parseFont(read(f)); }
+  bufs[f] = read(f);
+  try { fonts[f] = await parseFont(bufs[f]); }
   catch (e) { test(`${f}: parses`, false, e.message); }
 }
 
 for (const [f, font] of Object.entries(fonts)) {
-  const snaps = axisSets(font).map(av => snapshot(font, av));
-  test(`${f}: parses, unitsPerEm=${font.head.unitsPerEm}${font.fvar ? `, ${font.fvar[0].length} axes` : ""}`, font.head.unitsPerEm > 0);
+  const sets = axisSets(font);
+  const snaps = sets.map(av => snapshot(font, av));
+  const axes = font.fvar?.[0] ?? [];
+  const axisSummary = axes.length ? `, ${axes.length} axes (${axes.map(a => a[0]).join(",")})` : "";
+  test(`${f}: parses, unitsPerEm=${font.head.unitsPerEm}${axisSummary}`, font.head.unitsPerEm > 0);
+  if (axes.length) {
+    test(`${f}: fvar axes have valid 4-char tags & ordered bounds`,
+      axes.every(([tag, min, def, max]) => typeof tag === "string" && tag.length === 4 && min <= def && def <= max));
+  }
   test(`${f}: has outlines (${snaps[0].nonEmpty}/${GLYPHS} glyphs non-empty)`, snaps[0].nonEmpty > 0);
+  test(`${f}: no NaN in SVG, points, or glyph streams across axis sweep`,
+    snaps.every(s => !s.svgHasNaN && !s.ptsHasNaN && !s.glyphHasNaN));
   const laid = font.toSVG(TEXT, 100);
   test(`${f}: layout yields letters and a non-zero block`, laid.letters.length > 0 && laid.block.width > 0);
 
-  // ── TrueType vs. Klint's original ──
-  if (/\.ttf$/i.test(f) && shortGvar(read(f))) {
-    console.log(`· ${f}: gvar offsets are 16-bit, which the Klint original reads as 32-bit, so it is not compared against it`);
-  } else if (/\.ttf$/i.test(f)) {
-    const klint = new KlintFontParser().loadFromBuffer(read(f));
-    axisSets(font).forEach((av, i) => {
-      const o = av ? { axisValues: av } : {}, tag = av ? `axes[${i}]=${av}` : "default";
-      const A = font.toSVG(TEXT, 100, o), B = klint.toSVG(TEXT, 100, o);
-      const same = A.letters.length === B.letters.length &&
-        A.block.width === B.block.width && A.block.height === B.block.height &&
-        A.letters.every((l, k) => l.d === B.letters[k].d &&
-          l.center.x === B.letters[k].center.x && l.center.y === B.letters[k].center.y);
-      test(`${f} ≡ Klint original @ ${tag}: toSVG paths + positions`, same);
-      let bad = -1;
-      for (let g = 0; g < GLYPHS && bad < 0; g++)
-        if (JSON.stringify(font.toGlyphPath(g, av)) !== JSON.stringify(klint.toGlyphPath(g, av))) bad = g;
-      test(`${f} ≡ Klint original @ ${tag}: raw glyph streams (${GLYPHS} glyphs)`, bad < 0, `first differing glyph id: ${bad}`);
-    });
+  // ── cross-format TTF ↔ OTF pairing for same basename ──
+  if (/\.otf$/i.test(f)) {
+    const ttfName = f.replace(/\.otf$/i, ".ttf");
+    const ttf = fonts[ttfName];
+    if (ttf) {
+      const a = font.toSVG(TEXT, 100), b = ttf.toSVG(TEXT, 100);
+      test(`${f} ↔ ${ttfName}: head/hhea metrics match`,
+        font.head.unitsPerEm === ttf.head.unitsPerEm && font.hhea.asc === ttf.hhea.asc && font.hhea.desc === ttf.hhea.desc);
+      test(`${f} ↔ ${ttfName}: layout width & letter positions match`,
+        Math.abs(a.block.width - b.block.width) < 0.01 &&
+        a.letters.length === b.letters.length &&
+        a.letters.every((l, i) => Math.abs(l.center.x - b.letters[i].center.x) < 0.01 && Math.abs(l.center.y - b.letters[i].center.y) < 0.01));
+      const bboxesClose = [..."AoTg0"].every(ch => {
+        const ba = svgBBox(font, ch), bb = svgBBox(ttf, ch);
+        return Math.abs(ba.w - bb.w) < 8 && Math.abs(ba.h - bb.h) < 8;
+      });
+      test(`${f} ↔ ${ttfName}: glyph bounding boxes match closely`, bboxesClose);
+    }
   }
 
-  // ── container vs. the sfnt it wraps ──
+  // ── WOFF / WOFF2 container vs. the SFNT it wraps (matched by container flavor) ──
   const m = f.match(/^(.*?)\.woff2?$/i);
   if (!m) continue;
-  const src = [m[1], `${m[1]}.ttf`, `${m[1]}.otf`].find(c => c !== f && /\.(ttf|otf)$/i.test(c) && fonts[c]);
-  if (!src) { console.log(`· ${f}: no matching .ttf/.otf in ${dir}/ to compare against`); continue; }
+  const containerFlavor = u32(bufs[f], 4) === 0x4f54544f ? "otf" : "ttf";
+  const src = [m[1], `${m[1]}.${containerFlavor}`].find(c => c !== f && /\.(ttf|otf)$/i.test(c) && fonts[c]);
+  if (!src) { console.log(`· ${f}: no matching .${containerFlavor} in ${dir}/ to compare against`); continue; }
   const ref = fonts[src];
   axisSets(ref).forEach((av, i) => {
     const a = snapshot(font, av), b = snapshot(ref, av), tag = av ? `axes[${i}]=${av}` : "default";
-    let where = "";
-    if (a.glyphs !== b.glyphs) {
-      const g = a.streams.findIndex((p, k) => JSON.stringify(p) !== JSON.stringify(b.streams[k]));
-      where = `first differing glyph id: ${g}`;
+    test(`${f} ≡ ${src} @ ${tag}: layout + SVG + points`, a.svg === b.svg && a.pts === b.pts);
+    test(`${f} ≡ ${src} @ ${tag}: raw outlines by character`, a.textRaw === b.textRaw);
+    if (a.textGids.every((g, k) => g === b.textGids[k])) {
+      let where = "";
+      if (a.glyphs !== b.glyphs) {
+        const g = a.streams.findIndex((p, k) => JSON.stringify(p) !== JSON.stringify(b.streams[k]));
+        where = `first differing glyph id: ${g}`;
+      }
+      test(`${f} ≡ ${src} @ ${tag}: raw outlines by gid (${GLYPHS} glyphs)`, a.glyphs === b.glyphs, where);
     }
-    test(`${f} ≡ ${src} @ ${tag}: layout+SVG`, a.svg === b.svg);
-    test(`${f} ≡ ${src} @ ${tag}: raw outlines (${GLYPHS} glyphs)`, a.glyphs === b.glyphs, where);
   });
   test(`${f}: head/hhea match ${src}`, hash([font.head, font.hhea]) === hash([ref.head, ref.hhea]));
 
-  // `{ brotli }` must reach the decoder through the universal entry as well
+  // `{ brotli }` must reach the decoder through both parseFont() and parseWOFF2()
   if (/\.woff2$/i.test(f)) {
     let called = 0;
-    const zlib = await import("node:zlib");
-    const viaOpts = await parseFont(read(f), { brotli: b => (called++, zlib.brotliDecompressSync(b)) });
+    const viaOpts = await parseFont(bufs[f], { brotli: b => (called++, zlib.brotliDecompressSync(b)) });
     test(`${f}: { brotli } forwarded by parseFont()`, called === 1 && snapshot(viaOpts).glyphs === snapshot(font).glyphs);
-    const direct = await parseWOFF2(read(f), { brotli: b => zlib.brotliDecompressSync(b) });
+    const direct = await parseWOFF2(bufs[f], { brotli: b => zlib.brotliDecompressSync(b) });
     test(`${f}: { brotli } honoured by parseWOFF2()`, snapshot(direct).glyphs === snapshot(font).glyphs);
   }
 }

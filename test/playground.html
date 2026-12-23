@@ -129,11 +129,11 @@ async function load(file) {
       <b>${file.name}</b><br/>
       format: <b>${formatLabel}</b> · size: ${(file.size/1024).toFixed(1)} KB<br/>
       unitsPerEm: <b>${font.head.unitsPerEm}</b> · asc: ${font.hhea.asc} · desc: ${font.hhea.desc}<br/>
-      ${font.fvar ? `variable: <b>${font.fvar[0].length} axes</b>` : "static font"}
+      ${font.fvar ? `variable: <b>${font.fvar[0].length} axes (${font.fvar[0].map(a => a[0]).join(", ")})</b>` : "static font"}
     `;
     dbg.textContent = JSON.stringify({
       head: font.head, hhea: font.hhea,
-      fvar: font.fvar ? "[axes data]" : null,
+      fvar: font.fvar ? font.fvar[0] : null,
     }, null, 2);
     render();
   } catch (e) {
