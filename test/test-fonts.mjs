@@ -14,6 +14,7 @@ import fs from "node:fs";
 import crypto from "node:crypto";
 import { parseFont } from "../src/index.mjs";
 import { parseWOFF2 } from "../src/woff2.mjs";
+import { readSfntDirectory, u16 } from "../src/_common.mjs";
 import KlintFontParser from "../reference/klint-FontParser.mjs";
 
 const dir = process.env.FONTS_DIR || "fonts";
@@ -48,6 +49,12 @@ function snapshot(font, axisValues) {
     streams: glyphs, // raw, for pinpointing a mismatch
   };
 }
+// gvar may store its glyph offsets as 16-bit. The vendored Klint original reads them as
+// 32-bit whatever the table says, so it cannot parse such a font. test-unit.mjs covers them.
+const shortGvar = buf => {
+  const b = new Uint8Array(buf), { tables } = readSfntDirectory(b);
+  return !!tables.gvar && !(u16(b, tables.gvar[0] + 14) & 1);
+};
 const axisSets = font => {
   const axes = font.fvar?.[0] ?? [];
   return axes.length
@@ -69,7 +76,9 @@ for (const [f, font] of Object.entries(fonts)) {
   test(`${f}: layout yields letters and a non-zero block`, laid.letters.length > 0 && laid.block.width > 0);
 
   // ── TrueType vs. Klint's original ──
-  if (/\.ttf$/i.test(f)) {
+  if (/\.ttf$/i.test(f) && shortGvar(read(f))) {
+    console.log(`· ${f}: gvar offsets are 16-bit, which the Klint original reads as 32-bit, so it is not compared against it`);
+  } else if (/\.ttf$/i.test(f)) {
     const klint = new KlintFontParser().loadFromBuffer(read(f));
     axisSets(font).forEach((av, i) => {
       const o = av ? { axisValues: av } : {}, tag = av ? `axes[${i}]=${av}` : "default";

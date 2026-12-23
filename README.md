@@ -135,7 +135,9 @@ The WOFF2 numbers don't include a brotli decoder: browsers need one (see below).
 * **CFF2 (variable OpenType-CFF)** is not implemented. Static OTF / CFF v1 works
   fully, including CID-keyed fonts.
 * **Variable TTF** (`fvar` + `gvar` + `HVAR`) is fully supported and matches
-  Klint's behaviour exactly.
+  Klint's behaviour exactly, with one exception: `gvar` tables that store their glyph
+  offsets as 16-bit are read as such. The vendored Klint original reads them as 32-bit
+  and cannot parse those fonts.
 
 ## Testing
 
@@ -151,14 +153,15 @@ node test/visual.mjs              # writes test/visual.html — visual cross-for
 
 | File | Needs | Checks |
 |---|---|---|
-| `test-unit.mjs`  | nothing | format sniffing, sfnt assembly, inflate, the WOFF2 brotli fallback chain |
+| `test-unit.mjs`  | nothing | format sniffing, sfnt assembly, inflate, the WOFF2 brotli fallback chain, `gvar` offset sizes |
 | `test-fonts.mjs` | any fonts in `fonts/` | auto-discovered, see below |
 | `test-*.mjs` (older) | `fonts/Antique-Legacy-Medium.*` | the original suite, pinned to one family; skipped if absent |
 
 `test-fonts.mjs` checks, for every font it finds:
 - it parses and has outlines
 - every `.ttf` is **identical to Klint's original** (SVG paths, positions, raw glyph streams;
-  variable fonts at their axis min / default / max)
+  variable fonts at their axis min / default / max), unless its `gvar` uses 16-bit offsets,
+  which that parser cannot read
 - every `.woff` / `.woff2` is **identical to the `.ttf`/`.otf` it wraps** (name them
   `X.ttf.woff2` or `X.woff2`) — this exercises inflate, brotli and the full glyf-transform
   reconstruction
